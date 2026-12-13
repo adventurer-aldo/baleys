@@ -417,6 +417,7 @@ async function handleOpen(text) {
     }
 
     const target = net.connect(port, host);
+    target.setTimeout(10000); // fail fast instead of hanging until the client's own 30s timeout
     const tunnel = newTunnelState(
         (buf) => target.write(buf),
         () => target.destroy()
@@ -425,6 +426,10 @@ async function handleOpen(text) {
     target.on('connect', async () => {
         tunnels.set(id, tunnel);
         await sendToClient(`OPK:${id}`);
+    });
+    target.on('timeout', () => {
+        console.log(`Connect to ${host}:${port} timed out after 10s`);
+        target.destroy(new Error(`connect to ${host}:${port} timed out`));
     });
     target.on('data', (chunk) => { tunnelSendData(id, tunnel, chunk).catch(() => {}); });
     target.on('close', () => {
