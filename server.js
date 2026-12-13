@@ -44,13 +44,43 @@ if (redisClient) {
     redisClient.on('error', (e) => console.error('Redis error:', e.message));
 }
 
-const CLIENT_JID = `${CLIENT_PHONE}@s.whatsapp.net`;
-
 // ============ STATE ============
 const requestChunks = new Map(); // id -> { chunks: [], total, lastSeen }  (REQ/RES)
 const tunnels = new Map();       // id -> tunnel state                    (CONNECT)
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Some WhatsApp accounts are addressed by LID (Linked ID) rather than the
+// classic phone-number JID (@s.whatsapp.net) — sending to the wrong form
+// gets silently rejected. Resolved once at connect time via onWhatsApp(),
+// instead of hardcoded.
+let clientSendJid = null;       // JID we actually send TO (prefers lid)
+let clientMatchJids = new Set(); // JID forms we accept incoming messages FROM
+
+// Mirrors client.js's readiness guard: don't let a send fire while the
+// socket is reconnecting or before the client's JID has been resolved.
+let waReady = false;
+let waReadyWaiters = [];
+
+function setReady(isReady) {
+    waReady = isReady;
+    if (isReady) {
+        waReadyWaiters.forEach((r) => r());
+        waReadyWaiters = [];
+    }
+}
+
+function waitUntilReady(timeoutMs = 20000) {
+    if (waReady) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+            waReadyWaiters = waReadyWaiters.filter((r) => r !== onReady);
+            reject(new Error('WhatsApp socket not ready (still reconnecting)'));
+        }, timeoutMs);
+        const onReady = () => { clearTimeout(timer); resolve(); };
+        waReadyWaiters.push(onReady);
+    });
+}
 
 function extractText(msg) {
     const m = msg?.message;
@@ -108,9 +138,11 @@ async function connectToWhatsApp() {
                 .catch((e) => console.error('Failed to render QR code:', e));
         }
         if (connection === 'close') {
+            setReady(false); // do this first and unconditionally, before anything else
             waConnected = false;
             const statusCode = lastDisconnect?.error?.output?.statusCode;
             console.log('Server connection closed, status:', statusCode);
+            console.log('Full disconnect error:', lastDisconnect?.error);
             // Drop the old QR immediately rather than let the page show a dead
             // one with nothing telling you it's expired.
             latestQrDataUrl = null;
@@ -127,11 +159,26 @@ async function connectToWhatsApp() {
             }
         }
         if (connection === 'open') {
-            waConnected = true;
-            waLastEvent = 'connected';
-            latestQrDataUrl = null; // no longer needed once logged in
-            qrGeneratedAt = null;
-            console.log('Server WhatsApp connected!');
+            try {
+                const [result] = await socket.onWhatsApp(CLIENT_PHONE);
+                if (!result?.exists) {
+                    waLastEvent = `client number ${CLIENT_PHONE} not found on WhatsApp — check CLIENT_PHONE`;
+                    console.error(waLastEvent);
+                    return; // stay not-ready until this is fixed
+                }
+                clientSendJid = result.lid || result.jid; // prefer lid when present
+                clientMatchJids = new Set([result.jid, result.lid].filter(Boolean));
+                console.log(`Resolved client JID: sending to ${clientSendJid}`);
+
+                waConnected = true;
+                waLastEvent = 'connected';
+                latestQrDataUrl = null; // no longer needed once logged in
+                qrGeneratedAt = null;
+                setReady(true);
+                console.log('Server WhatsApp connected!');
+            } catch (e) {
+                console.error('Failed to resolve client JID:', e);
+            }
         }
     });
 
@@ -143,7 +190,7 @@ async function connectToWhatsApp() {
             // Security: only ever act on your own client's number. Without this,
             // anyone who learns this server's WhatsApp number could use your
             // desktop as an open internet relay.
-            if (msg.key.remoteJid !== CLIENT_JID) continue;
+            if (!clientMatchJids.has(msg.key.remoteJid)) continue;
 
             const text = extractText(msg);
             if (!text) continue;
@@ -222,7 +269,8 @@ function startStatusServer() {
 startStatusServer();
 
 async function sendToClient(text) {
-    await socket.sendMessage(CLIENT_JID, { text });
+    await waitUntilReady();
+    await socket.sendMessage(clientSendJid, { text });
 }
 
 async function sendChunked(prefix, id, str) {
