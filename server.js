@@ -21,7 +21,7 @@ const CLIENT_PHONE = '258876777755'; // the ONLY phone number this server will a
 const CHUNK_SIZE = 3000;
 const CHUNK_DELAY_MS = 150;
 // Must match client.js exactly.
-const AUTH_TOKEN = 'change-me-to-something-random';
+const AUTH_TOKEN = 'vanzieks';
 // Basic guardrail: only allow tunnels to port 443 (HTTPS) unless you extend this.
 const ALLOWED_TUNNEL_PORTS = new Set([443]);
 // This server does its real work over WhatsApp, not HTTP — this port is just a
