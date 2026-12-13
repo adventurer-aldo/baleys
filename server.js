@@ -10,17 +10,24 @@
 import { makeWASocket, useMultiFileAuthState, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
 import fetch from 'node-fetch';
 import net from 'net';
-import qrcode from 'qrcode-terminal';
+import { createServer } from 'http';
+import QRCode from 'qrcode';
 import pino from 'pino';
 
 // ============ CONFIGURATION ============
-const CLIENT_PHONE = '258876777755'; // the ONLY phone number this server will act on — your laptop's number
+const CLIENT_PHONE = '15559876543'; // the ONLY phone number this server will act on — your laptop's number
 const CHUNK_SIZE = 3000;
 const CHUNK_DELAY_MS = 150;
 // Must match client.js exactly.
 const AUTH_TOKEN = 'change-me-to-something-random';
 // Basic guardrail: only allow tunnels to port 443 (HTTPS) unless you extend this.
 const ALLOWED_TUNNEL_PORTS = new Set([443]);
+// This server does its real work over WhatsApp, not HTTP — this port is just a
+// small status/health endpoint. Several hosting platforms (Render, Railway,
+// Replit, etc.) expect a process to have SOME open port to consider it "live";
+// this satisfies that and also gives you a way to check the server is up from
+// outside. PORT env var wins if the platform sets one for you.
+const STATUS_PORT = process.env.PORT || 3000;
 
 const CLIENT_JID = `${CLIENT_PHONE}@s.whatsapp.net`;
 
@@ -61,17 +68,84 @@ const socket = makeWASocket({
 
 socket.ev.on('creds.update', saveCreds);
 
+let waConnected = false;
+let waLastEvent = 'starting';
+let latestQrDataUrl = null; // data: URL of the QR as a PNG, for the browser page
+
 socket.ev.on('connection.update', (update) => {
     const { connection, qr, lastDisconnect } = update;
     if (qr) {
-        console.log('Scan this QR code with WhatsApp:');
-        qrcode.generate(qr, { small: true });
+        waLastEvent = 'awaiting-qr-scan';
+        console.log('QR code ready — open the status page in your browser to scan it.');
+        QRCode.toDataURL(qr, { width: 320, margin: 2 })
+            .then((url) => { latestQrDataUrl = url; })
+            .catch((e) => console.error('Failed to render QR code:', e));
     }
     if (connection === 'close') {
+        waConnected = false;
+        waLastEvent = `closed (status ${lastDisconnect?.error?.output?.statusCode})`;
         console.log('Server connection closed, status:', lastDisconnect?.error?.output?.statusCode);
     }
-    if (connection === 'open') console.log('Server WhatsApp connected!');
+    if (connection === 'open') {
+        waConnected = true;
+        waLastEvent = 'connected';
+        latestQrDataUrl = null; // no longer needed once logged in
+        console.log('Server WhatsApp connected!');
+    }
 });
+
+function renderStatusPage() {
+    const bodyInner = waConnected
+        ? `<h1>&#9989; Connected</h1><p>WhatsApp is linked and the tunnel server is running.</p>`
+        : latestQrDataUrl
+            ? `<h1>Scan this QR code with WhatsApp</h1>
+               <img src="${latestQrDataUrl}" alt="WhatsApp QR code" width="320" height="320" />
+               <p>On your phone: WhatsApp &rarr; Linked Devices &rarr; Link a Device</p>`
+            : `<h1>Waiting for QR code&hellip;</h1><p>This page refreshes automatically every few seconds.</p>`;
+
+    return `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>WhatsApp Tunnel - Server Status</title>
+<meta http-equiv="refresh" content="3" />
+<style>
+  body { font-family: system-ui, sans-serif; background:#111; color:#eee; display:flex; flex-direction:column;
+         align-items:center; justify-content:center; min-height:100vh; margin:0; text-align:center; padding:2rem; }
+  img { background:#fff; padding:16px; border-radius:12px; }
+  .meta { opacity:0.6; margin-top:2rem; font-size:0.9rem; }
+</style>
+</head>
+<body>
+  ${bodyInner}
+  <p class="meta">Active tunnels: ${tunnels.size} &middot; Uptime: ${Math.floor(process.uptime())}s</p>
+</body>
+</html>`;
+}
+
+// Status page (human-readable, with the QR image) at "/", plain JSON at "/status.json".
+function startStatusServer() {
+    const httpServer = createServer((req, res) => {
+        if (req.url && req.url.startsWith('/status.json')) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                status: 'ok',
+                whatsappConnected: waConnected,
+                whatsappState: waLastEvent,
+                activeTunnels: tunnels.size,
+                pendingIncompleteRequests: requestChunks.size,
+                uptimeSeconds: Math.floor(process.uptime()),
+            }));
+            return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(renderStatusPage());
+    });
+    httpServer.listen(STATUS_PORT, () => {
+        console.log(`Status page: http://localhost:${STATUS_PORT}  (JSON at /status.json)`);
+    });
+}
+startStatusServer();
 
 async function sendToClient(text) {
     await socket.sendMessage(CLIENT_JID, { text });
