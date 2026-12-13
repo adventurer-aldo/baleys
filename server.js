@@ -128,7 +128,7 @@ async function connectToWhatsApp() {
 
     socket.ev.on('creds.update', saveCreds);
 
-    socket.ev.on('connection.update', (update) => {
+    socket.ev.on('connection.update', async (update) => {
         const { connection, qr, lastDisconnect } = update;
         if (qr) {
             waLastEvent = 'awaiting-qr-scan';
