@@ -123,7 +123,7 @@ async function connectToWhatsApp() {
         auth: state,
         version,
         logger: pino({ level: 'silent' }),
-        keepAliveIntervalMs: 60000,
+        keepAliveIntervalMs: 10000, // was 60000 — too infrequent; connection was being torn down roughly every 61s
     });
 
     socket.ev.on('creds.update', saveCreds);
