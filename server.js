@@ -15,7 +15,7 @@ import QRCode from 'qrcode';
 import pino from 'pino';
 
 // ============ CONFIGURATION ============
-const CLIENT_PHONE = '15559876543'; // the ONLY phone number this server will act on — your laptop's number
+const CLIENT_PHONE = '258876777755'; // the ONLY phone number this server will act on — your laptop's number
 const CHUNK_SIZE = 3000;
 const CHUNK_DELAY_MS = 150;
 // Must match client.js exactly.
