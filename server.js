@@ -186,6 +186,14 @@ async function connectToWhatsApp() {
         if (type !== 'notify') return;
 
         for (const msg of messages) {
+            // TEMP DIAGNOSTIC — remove once things work
+            console.log('Incoming msg:', {
+                fromMe: msg.key.fromMe,
+                remoteJid: msg.key.remoteJid,
+                matchesClient: clientMatchJids.has(msg.key.remoteJid),
+                clientMatchJids: [...clientMatchJids],
+            });
+
             if (msg.key.fromMe) continue;
             // Security: only ever act on your own client's number. Without this,
             // anyone who learns this server's WhatsApp number could use your
@@ -193,7 +201,11 @@ async function connectToWhatsApp() {
             if (!clientMatchJids.has(msg.key.remoteJid)) continue;
 
             const text = extractText(msg);
-            if (!text) continue;
+            if (!text) {
+                console.log('No extractable text from message, skipping.');
+                continue;
+            }
+            console.log('Dispatching message, prefix:', text.slice(0, 4));
 
             try {
                 if (text.startsWith('REQ:')) {
@@ -286,7 +298,10 @@ async function sendChunked(prefix, id, str) {
 // ============ REQ/RES (plain HTTP) ============
 async function handleReqChunk(text) {
     const parts = text.split(':');
-    if (parts.length < 4) return;
+    if (parts.length < 4) {
+        console.log('REQ chunk malformed (too few parts):', text.slice(0, 50));
+        return;
+    }
     const id = parts[1];
     const [seqStr, totalStr] = parts[2].split('/');
     const seq = parseInt(seqStr, 10);
@@ -299,6 +314,8 @@ async function handleReqChunk(text) {
     const entry = requestChunks.get(id);
     entry.chunks[seq] = chunkData;
     entry.lastSeen = Date.now();
+    const haveCount = entry.chunks.filter((c) => c !== undefined).length;
+    console.log(`REQ chunk ${id}: have ${haveCount}/${entry.total} (just received seq ${seq})`);
     if (!entry.chunks.every((c) => c !== undefined)) return;
     requestChunks.delete(id);
 
