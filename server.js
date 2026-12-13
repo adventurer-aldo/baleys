@@ -13,6 +13,8 @@ import net from 'net';
 import { createServer } from 'http';
 import QRCode from 'qrcode';
 import pino from 'pino';
+import Redis from 'ioredis';
+import { useRedisAuthState } from './redisAuthState.js';
 
 // ============ CONFIGURATION ============
 const CLIENT_PHONE = '258876777755'; // the ONLY phone number this server will act on — your laptop's number
@@ -28,6 +30,19 @@ const ALLOWED_TUNNEL_PORTS = new Set([443]);
 // this satisfies that and also gives you a way to check the server is up from
 // outside. PORT env var wins if the platform sets one for you.
 const STATUS_PORT = process.env.PORT || 3000;
+// Where the linked WhatsApp session (the thing that lets you skip re-scanning
+// the QR) gets saved. If REDIS_URL is set, the session is stored in Redis —
+// this is the path for Render's free tier, which has no persistent disk and
+// wipes local files on every deploy. Point it at a free Upstash Redis
+// instance (upstash.com — no card required, free tier persists to disk).
+// If REDIS_URL is unset, falls back to a local folder, which is fine for
+// testing on your own machine but will NOT survive a Render redeploy.
+const REDIS_URL = process.env.REDIS_URL || null;
+const AUTH_DIR = process.env.AUTH_DIR || './baileys_auth_server';
+const redisClient = REDIS_URL ? new Redis(REDIS_URL) : null;
+if (redisClient) {
+    redisClient.on('error', (e) => console.error('Redis error:', e.message));
+}
 
 const CLIENT_JID = `${CLIENT_PHONE}@s.whatsapp.net`;
 
@@ -69,7 +84,9 @@ let qrGeneratedAt = null;   // Date.now() of the current QR, so the page can sho
 // This wraps the whole connect flow so it can call itself again on a non-logout
 // close and hand you a brand new, scannable QR.
 async function connectToWhatsApp() {
-    const { state, saveCreds } = await useMultiFileAuthState('./baileys_auth_server');
+    const { state, saveCreds } = redisClient
+        ? await useRedisAuthState(redisClient)
+        : await useMultiFileAuthState(AUTH_DIR);
     const { version } = await fetchLatestBaileysVersion();
 
     socket = makeWASocket({
@@ -99,8 +116,11 @@ async function connectToWhatsApp() {
             latestQrDataUrl = null;
             qrGeneratedAt = null;
             if (statusCode === 401) {
-                waLastEvent = 'logged-out — delete ./baileys_auth_server and restart the process';
-                console.log('Logged out — delete ./baileys_auth_server and restart to re-link.');
+                const wipeHint = redisClient
+                    ? 'clear the "baileys:*" keys in Redis'
+                    : `delete ${AUTH_DIR}`;
+                waLastEvent = `logged-out — ${wipeHint} and restart the process`;
+                console.log(`Logged out — ${wipeHint} and restart to re-link.`);
             } else {
                 waLastEvent = 'reconnecting…';
                 setTimeout(connectToWhatsApp, 3000);
@@ -185,6 +205,7 @@ function startStatusServer() {
                 status: 'ok',
                 whatsappConnected: waConnected,
                 whatsappState: waLastEvent,
+                authBackend: redisClient ? 'redis' : 'local-filesystem',
                 activeTunnels: tunnels.size,
                 pendingIncompleteRequests: requestChunks.size,
                 uptimeSeconds: Math.floor(process.uptime()),
