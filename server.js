@@ -18,6 +18,12 @@ import { useRedisAuthState } from './redisAuthState.js';
 
 // ============ CONFIGURATION ============
 const CLIENT_PHONE = '258876777755'; // the ONLY phone number this server will act on — your laptop's number
+// onWhatsApp(CLIENT_PHONE) doesn't reliably report this account's LID every
+// time it's queried (seen returning it once, then omitting it on a later
+// connect) — but incoming messages from this account do arrive tagged with
+// it. Pinned here from direct observation as a fallback alongside whatever
+// onWhatsApp resolves dynamically at connect time.
+const CLIENT_KNOWN_LID = '245032313462951@lid';
 const CHUNK_SIZE = 3000;
 const CHUNK_DELAY_MS = 150;
 // Must match client.js exactly.
@@ -166,8 +172,8 @@ async function connectToWhatsApp() {
                     console.error(waLastEvent);
                     return; // stay not-ready until this is fixed
                 }
-                clientSendJid = result.lid || result.jid; // prefer lid when present
-                clientMatchJids = new Set([result.jid, result.lid].filter(Boolean));
+                clientSendJid = result.lid || CLIENT_KNOWN_LID || result.jid; // prefer freshly-resolved lid, then the pinned fallback
+                clientMatchJids = new Set([result.jid, result.lid, CLIENT_KNOWN_LID].filter(Boolean));
                 console.log(`Resolved client JID: sending to ${clientSendJid}`);
 
                 waConnected = true;
