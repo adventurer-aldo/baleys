@@ -461,5 +461,12 @@ function handleTunnelFin(text) {
     tunnel.onClose();
 }
 
+// ============ CRASH GUARDS ============
+// Mirrors client.js: a single corrupted/undecryptable message (and Baileys'
+// own internal retry-request for it) can throw from deep inside the library.
+// Log it and keep running rather than take the whole server down.
+process.on('unhandledRejection', (e) => console.error('Unhandled rejection (continuing):', e));
+process.on('uncaughtException', (e) => console.error('Uncaught exception (continuing):', e));
+
 // ============ START ============
 connectToWhatsApp();
