@@ -1,0 +1,273 @@
+// WhatsApp Data Tunnel - Server Side
+// Runs on the remote machine (desktop) that has real internet access.
+//
+// Handles two kinds of traffic from the client, over the same WhatsApp chat:
+//  - REQ/RES: one-shot request/response for plain http:// traffic.
+//  - OPN/OPK/OPE/TUN/FIN: a raw byte-stream tunnel for CONNECT (https://) —
+//    opens a real TCP socket to the target and relays bytes opaquely in both
+//    directions. We never see decrypted TLS; we're just a dumb relay.
+
+import { makeWASocket, useMultiFileAuthState, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
+import fetch from 'node-fetch';
+import net from 'net';
+import qrcode from 'qrcode-terminal';
+import pino from 'pino';
+
+// ============ CONFIGURATION ============
+const CLIENT_PHONE = '15559876543'; // the ONLY phone number this server will act on — your laptop's number
+const CHUNK_SIZE = 3000;
+const CHUNK_DELAY_MS = 150;
+// Must match client.js exactly.
+const AUTH_TOKEN = 'change-me-to-something-random';
+// Basic guardrail: only allow tunnels to port 443 (HTTPS) unless you extend this.
+const ALLOWED_TUNNEL_PORTS = new Set([443]);
+
+const CLIENT_JID = `${CLIENT_PHONE}@s.whatsapp.net`;
+
+// ============ STATE ============
+const requestChunks = new Map(); // id -> { chunks: [], total, lastSeen }  (REQ/RES)
+const tunnels = new Map();       // id -> tunnel state                    (CONNECT)
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function extractText(msg) {
+    const m = msg?.message;
+    if (!m) return null;
+    if (m.conversation) return m.conversation;
+    if (m.extendedTextMessage?.text) return m.extendedTextMessage.text;
+    if (m.ephemeralMessage?.message) return extractText({ message: m.ephemeralMessage.message });
+    if (m.viewOnceMessage?.message) return extractText({ message: m.viewOnceMessage.message });
+    if (m.viewOnceMessageV2?.message) return extractText({ message: m.viewOnceMessageV2.message });
+    return null;
+}
+
+setInterval(() => {
+    const cutoff = Date.now() - 120000;
+    for (const [id, entry] of requestChunks) {
+        if (entry.lastSeen < cutoff) requestChunks.delete(id);
+    }
+}, 30000);
+
+// ============ WHATSAPP ============
+const { state, saveCreds } = await useMultiFileAuthState('./baileys_auth_server');
+const { version } = await fetchLatestBaileysVersion();
+
+const socket = makeWASocket({
+    auth: state,
+    version,
+    logger: pino({ level: 'silent' }),
+    keepAliveIntervalMs: 60000,
+});
+
+socket.ev.on('creds.update', saveCreds);
+
+socket.ev.on('connection.update', (update) => {
+    const { connection, qr, lastDisconnect } = update;
+    if (qr) {
+        console.log('Scan this QR code with WhatsApp:');
+        qrcode.generate(qr, { small: true });
+    }
+    if (connection === 'close') {
+        console.log('Server connection closed, status:', lastDisconnect?.error?.output?.statusCode);
+    }
+    if (connection === 'open') console.log('Server WhatsApp connected!');
+});
+
+async function sendToClient(text) {
+    await socket.sendMessage(CLIENT_JID, { text });
+}
+
+async function sendChunked(prefix, id, str) {
+    const chunks = [];
+    for (let i = 0; i < str.length; i += CHUNK_SIZE) chunks.push(str.slice(i, i + CHUNK_SIZE));
+    if (chunks.length === 0) chunks.push('');
+    for (let i = 0; i < chunks.length; i++) {
+        await sendToClient(`${prefix}:${id}:${i}/${chunks.length}:${chunks[i]}`);
+        if (i < chunks.length - 1) await sleep(CHUNK_DELAY_MS);
+    }
+}
+
+// ============ REQ/RES (plain HTTP) ============
+async function handleReqChunk(text) {
+    const parts = text.split(':');
+    if (parts.length < 4) return;
+    const id = parts[1];
+    const [seqStr, totalStr] = parts[2].split('/');
+    const seq = parseInt(seqStr, 10);
+    const total = parseInt(totalStr, 10);
+    const chunkData = parts.slice(3).join(':');
+
+    if (!requestChunks.has(id)) {
+        requestChunks.set(id, { chunks: new Array(total), total, lastSeen: Date.now() });
+    }
+    const entry = requestChunks.get(id);
+    entry.chunks[seq] = chunkData;
+    entry.lastSeen = Date.now();
+    if (!entry.chunks.every((c) => c !== undefined)) return;
+    requestChunks.delete(id);
+
+    const fullEncoded = entry.chunks.join('');
+    const decoded = Buffer.from(fullEncoded, 'base64').toString('utf-8');
+    const request = JSON.parse(decoded);
+
+    console.log(`Received request ${request.id} for ${request.url}`);
+    if (request.token !== AUTH_TOKEN) {
+        console.warn(`Rejected request ${request.id}: bad auth token`);
+        return;
+    }
+
+    let responseData;
+    try {
+        const headers = Object.fromEntries(
+            Object.entries(request.headers || {}).filter(
+                ([k]) => !['host', 'connection', 'content-length'].includes(k.toLowerCase())
+            )
+        );
+        const fetchOpts = { method: request.method, headers };
+        if (request.bodyBase64) fetchOpts.body = Buffer.from(request.bodyBase64, 'base64');
+
+        const response = await fetch(request.url, fetchOpts);
+        const bodyBuf = Buffer.from(await response.arrayBuffer());
+        responseData = {
+            status: response.status,
+            headers: Object.fromEntries(response.headers.entries()),
+            bodyBase64: bodyBuf.toString('base64'),
+        };
+    } catch (e) {
+        console.error(`Error fetching ${request.url}:`, e);
+        responseData = {
+            status: 502,
+            headers: { 'content-type': 'text/plain' },
+            bodyBase64: Buffer.from(`Fetch error: ${e.message}`, 'utf-8').toString('base64'),
+        };
+    }
+
+    const encoded = Buffer.from(JSON.stringify(responseData), 'utf-8').toString('base64');
+    await sendChunked('RES', request.id, encoded);
+    console.log(`Sent response for ${request.id}`);
+}
+
+// ============ CONNECT tunnel ============
+function newTunnelState(onData, onClose) {
+    return {
+        sendSeq: 0,
+        nextRecvSeq: 0,
+        recvBuffer: new Map(),
+        onData,
+        onClose,
+        sending: Promise.resolve(),
+    };
+}
+
+function queueSend(tunnel, fn) {
+    tunnel.sending = tunnel.sending.then(fn, fn);
+    return tunnel.sending;
+}
+
+async function tunnelSendData(id, tunnel, buf) {
+    const b64 = buf.toString('base64');
+    const pieces = [];
+    for (let i = 0; i < b64.length; i += CHUNK_SIZE) pieces.push(b64.slice(i, i + CHUNK_SIZE));
+    for (const piece of pieces) {
+        const seq = tunnel.sendSeq++;
+        await queueSend(tunnel, () => sendToClient(`TUN:${id}:${seq}:${piece}`));
+        await sleep(CHUNK_DELAY_MS);
+    }
+}
+
+function deliverInOrder(tunnel, seq, chunkB64) {
+    tunnel.recvBuffer.set(seq, chunkB64);
+    while (tunnel.recvBuffer.has(tunnel.nextRecvSeq)) {
+        const data = tunnel.recvBuffer.get(tunnel.nextRecvSeq);
+        tunnel.recvBuffer.delete(tunnel.nextRecvSeq);
+        tunnel.nextRecvSeq++;
+        tunnel.onData(Buffer.from(data, 'base64'));
+    }
+}
+
+async function handleOpen(text) {
+    // OPN:<id>:<host>:<port>
+    const parts = text.split(':');
+    const id = parts[1];
+    const host = parts[2];
+    const port = parseInt(parts[3], 10);
+
+    if (!ALLOWED_TUNNEL_PORTS.has(port)) {
+        await sendToClient(`OPE:${id}:port ${port} not allowed`);
+        return;
+    }
+
+    const target = net.connect(port, host);
+    const tunnel = newTunnelState(
+        (buf) => target.write(buf),
+        () => target.destroy()
+    );
+
+    target.on('connect', async () => {
+        tunnels.set(id, tunnel);
+        await sendToClient(`OPK:${id}`);
+    });
+    target.on('data', (chunk) => { tunnelSendData(id, tunnel, chunk).catch(() => {}); });
+    target.on('close', () => {
+        if (tunnels.has(id)) { tunnels.delete(id); sendToClient(`FIN:${id}`).catch(() => {}); }
+    });
+    target.on('error', async (e) => {
+        if (!tunnels.has(id)) {
+            // failed before ever connecting
+            await sendToClient(`OPE:${id}:${e.message}`);
+        } else {
+            tunnels.delete(id);
+            await sendToClient(`FIN:${id}`).catch(() => {});
+        }
+        target.destroy();
+    });
+}
+
+function handleTunnelData(text) {
+    const parts = text.split(':');
+    if (parts.length < 4) return;
+    const id = parts[1];
+    const seq = parseInt(parts[2], 10);
+    const chunkB64 = parts.slice(3).join(':');
+    const tunnel = tunnels.get(id);
+    if (!tunnel) return;
+    deliverInOrder(tunnel, seq, chunkB64);
+}
+
+function handleTunnelFin(text) {
+    const id = text.split(':')[1];
+    const tunnel = tunnels.get(id);
+    if (!tunnel) return;
+    tunnels.delete(id);
+    tunnel.onClose();
+}
+
+// ============ MESSAGE ROUTER ============
+socket.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (type !== 'notify') return;
+
+    for (const msg of messages) {
+        if (msg.key.fromMe) continue;
+        // Security: only ever act on your own client's number. Without this,
+        // anyone who learns this server's WhatsApp number could use your
+        // desktop as an open internet relay.
+        if (msg.key.remoteJid !== CLIENT_JID) continue;
+
+        const text = extractText(msg);
+        if (!text) continue;
+
+        try {
+            if (text.startsWith('REQ:')) {
+                await handleReqChunk(text);
+            } else if (text.startsWith('OPN:')) {
+                await handleOpen(text);
+            } else if (text.startsWith('TUN:')) {
+                handleTunnelData(text);
+            } else if (text.startsWith('FIN:')) {
+                handleTunnelFin(text);
+            }
+        } catch (e) {
+            console.error('Error processing message:', e);
+        }
+    }
+});
