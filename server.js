@@ -56,52 +56,105 @@ setInterval(() => {
 }, 30000);
 
 // ============ WHATSAPP ============
-const { state, saveCreds } = await useMultiFileAuthState('./baileys_auth_server');
-const { version } = await fetchLatestBaileysVersion();
-
-const socket = makeWASocket({
-    auth: state,
-    version,
-    logger: pino({ level: 'silent' }),
-    keepAliveIntervalMs: 60000,
-});
-
-socket.ev.on('creds.update', saveCreds);
-
+let socket = null;
 let waConnected = false;
 let waLastEvent = 'starting';
 let latestQrDataUrl = null; // data: URL of the QR as a PNG, for the browser page
+let qrGeneratedAt = null;   // Date.now() of the current QR, so the page can show its age
 
-socket.ev.on('connection.update', (update) => {
-    const { connection, qr, lastDisconnect } = update;
-    if (qr) {
-        waLastEvent = 'awaiting-qr-scan';
-        console.log('QR code ready — open the status page in your browser to scan it.');
-        QRCode.toDataURL(qr, { width: 320, margin: 2 })
-            .then((url) => { latestQrDataUrl = url; })
-            .catch((e) => console.error('Failed to render QR code:', e));
-    }
-    if (connection === 'close') {
-        waConnected = false;
-        waLastEvent = `closed (status ${lastDisconnect?.error?.output?.statusCode})`;
-        console.log('Server connection closed, status:', lastDisconnect?.error?.output?.statusCode);
-    }
-    if (connection === 'open') {
-        waConnected = true;
-        waLastEvent = 'connected';
-        latestQrDataUrl = null; // no longer needed once logged in
-        console.log('Server WhatsApp connected!');
-    }
-});
+// A fresh WhatsApp QR is generally only valid for something like 20-60 seconds.
+// Baileys rotates it a few times on its own, but eventually gives up and closes
+// the connection if nothing scans it in time — at which point nothing was
+// restarting the handshake, so the page was left showing a dead QR forever.
+// This wraps the whole connect flow so it can call itself again on a non-logout
+// close and hand you a brand new, scannable QR.
+async function connectToWhatsApp() {
+    const { state, saveCreds } = await useMultiFileAuthState('./baileys_auth_server');
+    const { version } = await fetchLatestBaileysVersion();
+
+    socket = makeWASocket({
+        auth: state,
+        version,
+        logger: pino({ level: 'silent' }),
+        keepAliveIntervalMs: 60000,
+    });
+
+    socket.ev.on('creds.update', saveCreds);
+
+    socket.ev.on('connection.update', (update) => {
+        const { connection, qr, lastDisconnect } = update;
+        if (qr) {
+            waLastEvent = 'awaiting-qr-scan';
+            console.log('QR code ready — open the status page in your browser to scan it.');
+            QRCode.toDataURL(qr, { width: 320, margin: 2 })
+                .then((url) => { latestQrDataUrl = url; qrGeneratedAt = Date.now(); })
+                .catch((e) => console.error('Failed to render QR code:', e));
+        }
+        if (connection === 'close') {
+            waConnected = false;
+            const statusCode = lastDisconnect?.error?.output?.statusCode;
+            console.log('Server connection closed, status:', statusCode);
+            // Drop the old QR immediately rather than let the page show a dead
+            // one with nothing telling you it's expired.
+            latestQrDataUrl = null;
+            qrGeneratedAt = null;
+            if (statusCode === 401) {
+                waLastEvent = 'logged-out — delete ./baileys_auth_server and restart the process';
+                console.log('Logged out — delete ./baileys_auth_server and restart to re-link.');
+            } else {
+                waLastEvent = 'reconnecting…';
+                setTimeout(connectToWhatsApp, 3000);
+            }
+        }
+        if (connection === 'open') {
+            waConnected = true;
+            waLastEvent = 'connected';
+            latestQrDataUrl = null; // no longer needed once logged in
+            qrGeneratedAt = null;
+            console.log('Server WhatsApp connected!');
+        }
+    });
+
+    socket.ev.on('messages.upsert', async ({ messages, type }) => {
+        if (type !== 'notify') return;
+
+        for (const msg of messages) {
+            if (msg.key.fromMe) continue;
+            // Security: only ever act on your own client's number. Without this,
+            // anyone who learns this server's WhatsApp number could use your
+            // desktop as an open internet relay.
+            if (msg.key.remoteJid !== CLIENT_JID) continue;
+
+            const text = extractText(msg);
+            if (!text) continue;
+
+            try {
+                if (text.startsWith('REQ:')) {
+                    await handleReqChunk(text);
+                } else if (text.startsWith('OPN:')) {
+                    await handleOpen(text);
+                } else if (text.startsWith('TUN:')) {
+                    handleTunnelData(text);
+                } else if (text.startsWith('FIN:')) {
+                    handleTunnelFin(text);
+                }
+            } catch (e) {
+                console.error('Error processing message:', e);
+            }
+        }
+    });
+}
 
 function renderStatusPage() {
+    const qrAgeSec = qrGeneratedAt ? Math.floor((Date.now() - qrGeneratedAt) / 1000) : null;
     const bodyInner = waConnected
         ? `<h1>&#9989; Connected</h1><p>WhatsApp is linked and the tunnel server is running.</p>`
         : latestQrDataUrl
             ? `<h1>Scan this QR code with WhatsApp</h1>
                <img src="${latestQrDataUrl}" alt="WhatsApp QR code" width="320" height="320" />
-               <p>On your phone: WhatsApp &rarr; Linked Devices &rarr; Link a Device</p>`
-            : `<h1>Waiting for QR code&hellip;</h1><p>This page refreshes automatically every few seconds.</p>`;
+               <p>On your phone: WhatsApp &rarr; Linked Devices &rarr; Link a Device</p>
+               <p class="meta">Generated ${qrAgeSec}s ago${qrAgeSec > 40 ? ' &mdash; about to expire, a new one is coming' : ''}</p>`
+            : `<h1>Waiting for QR code&hellip;</h1><p>${waLastEvent === 'reconnecting…' ? 'Previous QR expired, reconnecting for a new one' : 'This page refreshes automatically every few seconds.'}</p>`;
 
     return `<!DOCTYPE html>
 <html>
@@ -316,32 +369,5 @@ function handleTunnelFin(text) {
     tunnel.onClose();
 }
 
-// ============ MESSAGE ROUTER ============
-socket.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return;
-
-    for (const msg of messages) {
-        if (msg.key.fromMe) continue;
-        // Security: only ever act on your own client's number. Without this,
-        // anyone who learns this server's WhatsApp number could use your
-        // desktop as an open internet relay.
-        if (msg.key.remoteJid !== CLIENT_JID) continue;
-
-        const text = extractText(msg);
-        if (!text) continue;
-
-        try {
-            if (text.startsWith('REQ:')) {
-                await handleReqChunk(text);
-            } else if (text.startsWith('OPN:')) {
-                await handleOpen(text);
-            } else if (text.startsWith('TUN:')) {
-                handleTunnelData(text);
-            } else if (text.startsWith('FIN:')) {
-                handleTunnelFin(text);
-            }
-        } catch (e) {
-            console.error('Error processing message:', e);
-        }
-    }
-});
+// ============ START ============
+connectToWhatsApp();
